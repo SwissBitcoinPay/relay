@@ -1,0 +1,134 @@
+name: Release
+
+# Makes a release when main carries a version that has no tag yet (`npm run version:bump -- <x.y.z>`
+# in a pull request, then merged: docs/RELEASING.md). The checks, then the tag v<version> on that
+# commit and its GitHub release, with notes generated from the merged pull requests. Run it again by
+# hand ("Run workflow" on main) after a failure: it releases main if its version is still untagged.
+# Nothing is deployed from GitHub: releases are deployed with deploy/deploy.sh (docs/RELEASING.md).
+#
+# Only the last job may write to the repository, and it runs no code of the repository nor of its
+# dependencies: the checks, which run npm's packages, have a read-only token.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    name: Is there a version to release?
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      release: ${{ steps.plan.outputs.release }}
+      version: ${{ steps.plan.outputs.version }}
+    steps:
+      # This job's temporary files in its own directory (RUNNER_TEMP), and the tools it needs.
+      - name: The runner
+        run: |
+          echo "TMPDIR=$RUNNER_TEMP" >> "$GITHUB_ENV"
+          command -v gh > /dev/null ||
+            { echo "::error::This runner lacks: gh (docs/RELEASING.md, 'Where the workflows run')."; exit 1; }
+      - name: Only from main
+        if: github.ref != 'refs/heads/main'
+        run: |
+          echo "::error::Releases are made from main, not from $GITHUB_REF."
+          exit 1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .nvmrc
+      - id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(node scripts/version.mjs check)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          tagged=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/v$version" \
+            --jq "[.[] | select(.ref == \"refs/tags/v$version\")] | length")
+          if [[ $tagged != 0 ]]; then
+            echo "v$version is already released: nothing to release."
+            echo "release=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "Releasing v$version from $GITHUB_SHA."
+            echo "release=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  check:
+    name: Checks
+    needs: plan
+    if: needs.plan.outputs.release == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
+    steps:
+      # This job's temporary files in its own directory (RUNNER_TEMP), and the tools it needs.
+      - name: The runner
+        run: |
+          echo "TMPDIR=$RUNNER_TEMP" >> "$GITHUB_ENV"
+          missing=""
+          for tool in git python3; do
+            command -v "$tool" > /dev/null || missing="$missing $tool"
+          done
+          [[ -z $missing ]] ||
+            { echo "::error::This runner lacks:$missing (docs/RELEASING.md, 'Where the workflows run')."; exit 1; }
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .nvmrc
+      - run: npm ci
+      - run: npm run check
+      # ShellCheck 0.11.0, pinned by its hash (scripts/shellcheck.sh).
+      - run: scripts/shellcheck.sh
+      - name: The version planned
+        run: '[[ $(node scripts/version.mjs check) == "$VERSION" ]]'
+
+  publish:
+    name: Tag and GitHub release
+    needs: [plan, check]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      # This job's temporary files in its own directory (RUNNER_TEMP), and the tools it needs.
+      - name: The runner
+        run: |
+          echo "TMPDIR=$RUNNER_TEMP" >> "$GITHUB_ENV"
+          command -v gh > /dev/null ||
+            { echo "::error::This runner lacks: gh (docs/RELEASING.md, 'Where the workflows run')."; exit 1; }
+      - name: Publish v${{ needs.plan.outputs.version }}
+        run: |
+          tag="v$VERSION"
+          tagged=$(gh api "repos/$GH_REPO/git/matching-refs/tags/$tag" \
+            --jq "[.[] | select(.ref == \"refs/tags/$tag\")] | length")
+          [[ $tagged == 0 ]] || { echo "::error::$tag was tagged meanwhile."; exit 1; }
+          # A draft left by an attempt that failed half-way: removed, so the release is made once.
+          for id in $(gh api --paginate "repos/$GH_REPO/releases" \
+            --jq ".[] | select(.draft and .tag_name == \"$tag\") | .id"); do
+            gh api -X DELETE "repos/$GH_REPO/releases/$id"
+          done
+          # The tag is made on the commit the checks passed on.
+          gh release create "$tag" --target "$GITHUB_SHA" --title "$tag" --generate-notes
+          url=$(gh release view "$tag" --json url --jq .url)
+          echo "### Released [$tag]($url)" >> "$GITHUB_STEP_SUMMARY"
+          {
+            echo
+            echo "To put it on a relay, from the repository on your machine (docs/RELEASING.md):"
+            echo "\`deploy/deploy.sh <admin>@<server> <the relay's name> $VERSION\`."
+          } >> "$GITHUB_STEP_SUMMARY"

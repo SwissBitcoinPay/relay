@@ -1,0 +1,51 @@
+name: CI
+
+# Every pull request and every push to main: the version's files agree, types, tests (no network:
+# Expo is a local fake) and the deployment scripts (shellcheck), on every Node release line the
+# relay supports (package.json "engines": 24.12 or later), and on .nvmrc's exact version, the one
+# the relay's image (Dockerfile) and the Release workflow run.
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  checks:
+    name: Checks (Node ${{ matrix.node }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        # Each release line at its latest version, and .nvmrc's exact one.
+        node: ["24", "26", ".nvmrc"]
+    steps:
+      # This job's temporary files in its own directory (RUNNER_TEMP), and the tools it needs.
+      - name: The runner
+        run: |
+          echo "TMPDIR=$RUNNER_TEMP" >> "$GITHUB_ENV"
+          missing=""
+          for tool in git python3; do
+            command -v "$tool" > /dev/null || missing="$missing $tool"
+          done
+          [[ -z $missing ]] ||
+            { echo "::error::This runner lacks:$missing (docs/RELEASING.md, 'Where the workflows run')."; exit 1; }
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: ${{ matrix.node != '.nvmrc' && matrix.node || '' }}
+          node-version-file: ${{ matrix.node == '.nvmrc' && '.nvmrc' || '' }}
+      # From package-lock.json, as the relay's image is built.
+      - run: npm ci
+      - run: npm run check
+      # ShellCheck 0.11.0, pinned by its hash (scripts/shellcheck.sh).
+      - run: scripts/shellcheck.sh

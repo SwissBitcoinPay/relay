@@ -1,0 +1,47 @@
+# Changelog
+
+## 1.0.0 - 2026-11-26
+
+First public release.
+
+### Payments
+
+- Relay between BoltCard-style NTAG 424 DNA cards (LNURL-withdraw, LUD-03) and the cardholder's
+  phone wallet. The relay holds no key and no funds: the phone decides and pays.
+- Taps are recognised by fingerprints the phone uploads in advance; a tap erases its fingerprint
+  and every earlier one of the channel (no replay).
+- The terminal is answered at once; its invoice reaches the phone over a WebSocket
+  (`/wait/<session>`), and the phone's answer goes back to the terminal within 65 s.
+- Optional payee proof (LUD-06 metadata and LUD-21 verify URL), forwarded as is so that the phone
+  can check whom it pays.
+- A phone may hand a session over to another socket (`{"hold":true}`), for instance from an iOS
+  notification service extension to the app.
+- The relay writes no text: errors use the LNURL shape with an empty reason; only the
+  cardholder's app writes what a terminal shows.
+
+### Waking the phone
+
+- The wake-up packet is sealed (ECIES, P-256) for the phone's key and sent through Expo Push,
+  without an Expo access token.
+- Push tokens are stored only sealed per fingerprint, under a key that only the matching tap
+  reveals.
+- Open-app mode: a phone that misses the notification fetches the packet for 60 s
+  (`GET /v1/channel/pending`).
+- Listening phones (`/v1/listen`): a phone without Google's push keeps its own WebSocket and
+  receives each tap at once, with a configurable heartbeat.
+
+### Privacy and abuse limits
+
+- No access log, no client address stored, only anonymous hourly counters in the application log.
+- Rate limits per client address and per channel, bounds on sessions, waiting terminals and
+  listening phones, most of them configurable; an optional proof of work on channel creation.
+- Inactive channels are erased after 3 years.
+
+### Hosting
+
+- Docker Compose with Caddy (automatic TLS); no secret, key or account needed.
+- `/.well-known/security.txt` and the security contact's OpenPGP key served by Caddy.
+- `deploy/` installs and updates a relay on Debian 12/13 or Ubuntu 24.04/26.04 over SSH:
+  automatic security updates, SSH by key only, a health watchdog, and optional nightly backups
+  encrypted with age (copied off the server with rclone if wanted), with a restore script.
+- `scripts/smoke.mjs` checks a running relay end to end.

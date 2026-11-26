@@ -1,0 +1,69 @@
+# Two containers: Caddy (TLS for PUBLIC_HOST) in front of the relay. No secret is needed.
+services:
+  caddy:
+    image: caddy:2.11.7
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    environment:
+      PUBLIC_HOST: ${PUBLIC_HOST:?set PUBLIC_HOST in .env}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./.well-known/security.txt:/srv/.well-known/security.txt:ro
+      - ./.well-known/pgp-key.txt:/srv/.well-known/pgp-key.txt:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    # Two file descriptors per listening phone (/v1/listen): its TLS connection and the relay's. Caddy
+    # raises its own limit to this ceiling, set here whatever Docker's default.
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
+    depends_on:
+      - relay
+
+  relay:
+    build: .
+    restart: unless-stopped
+    environment:
+      PUBLIC_HOST: ${PUBLIC_HOST:?set PUBLIC_HOST in .env}
+      PORT: "8080"
+      DB_PATH: /data/relay.sqlite
+      # Caddy reaches the relay from the Compose network (a private range): trust its X-Forwarded-For,
+      # which Caddy rewrites with the real client address. The relay's port is not published.
+      TRUST_PROXY: uniquelocal
+      RATE_CHANNEL_PER_MINUTE: ${RATE_CHANNEL_PER_MINUTE:-120}
+      RATE_CREATE_PER_HOUR: ${RATE_CREATE_PER_HOUR:-30}
+      RATE_TAP_PER_MINUTE: ${RATE_TAP_PER_MINUTE:-100}
+      CHANNEL_POW_BITS: ${CHANNEL_POW_BITS:-0}
+      RATE_LISTEN_PER_MINUTE: ${RATE_LISTEN_PER_MINUTE:-120}
+      LISTEN_MAX: ${LISTEN_MAX:-5000}
+      LISTEN_MAX_PER_ADDRESS: ${LISTEN_MAX_PER_ADDRESS:-500}
+      WAITING_MAX_PER_ADDRESS: ${WAITING_MAX_PER_ADDRESS:-200}
+      LISTEN_HEARTBEAT_SECONDS: ${LISTEN_HEARTBEAT_SECONDS:-240}
+    # One file descriptor per listening phone (/v1/listen). Node raises its own limit to this ceiling
+    # (checked with Node 24.21), set here whatever Docker's default.
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
+    volumes:
+      - relay_data:/data
+    # A terminal may wait 65 s on /cb: let in-flight payments finish on `docker compose down`.
+    stop_grace_period: 70s
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+volumes:
+  caddy_data:
+  caddy_config:
+  relay_data:

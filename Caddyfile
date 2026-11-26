@@ -1,0 +1,31 @@
+# TLS certificates are obtained and renewed automatically for PUBLIC_HOST (ports 80 and 443).
+# No `log` directive on purpose: no HTTP access log, no client address written anywhere.
+{
+	# When Caddy stops (a release that changes this file recreates it, a reboot), it accepts no new
+	# connection and waits for the open ones: the listening phones' sockets and the terminals waiting
+	# on /cb never end by themselves. Caddy's default waits forever, until Docker kills it after 10 s,
+	# refusing every tap meanwhile; with 1 s, a restart takes about 1.5 s. The phones are told (1001)
+	# and reconnect.
+	grace_period 1s
+}
+
+{$PUBLIC_HOST} {
+	# Who to write to about a vulnerability (RFC 9116, SECURITY.md): the release's
+	# .well-known/security.txt and the OpenPGP key it names, mounted read-only (docker-compose.yml),
+	# served as text/plain.
+	@security path /.well-known/security.txt /.well-known/pgp-key.txt
+	handle @security {
+		root * /srv
+		file_server
+	}
+	handle {
+		reverse_proxy relay:8080
+	}
+	# While the relay is down (restart, update): an LNURL-shaped error, without text (README, API).
+	# Handled here, the proxy error is logged at debug level only; otherwise Caddy's error log would
+	# record each such request, client address and query string (p, c, k1, invoice, wsToken) included.
+	handle_errors {
+		header Content-Type application/json
+		respond `{"status":"ERROR","reason":""}` {err.status_code}
+	}
+}
