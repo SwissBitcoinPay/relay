@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.0.1 - 2026-12-05
+
+### Security
+
+- `ws` 8.23.1, the WebSocket library behind `/wait/<session>` and `/v1/listen`. A client that sent
+  pings without reading the answers could make the relay's memory grow without bound
+  ([GHSA-37g9-w4hg-h9qr](https://github.com/advisories/GHSA-37g9-w4hg-h9qr)); such a connection is
+  now closed once 60 answers wait to be sent.
+
 ## 1.0.0 - 2026-11-26
 
 First public release.
