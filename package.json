@@ -1,6 +1,6 @@
 {
   "name": "card-relay",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "private": true,
   "license": "Apache-2.0",
   "description": "Relay between BoltCard-style NTAG 424 DNA cards (LNURL-withdraw, LUD-03) and the cardholder's phone wallet. Holds no key and no funds.",
