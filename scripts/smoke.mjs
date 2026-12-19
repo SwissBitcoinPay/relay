@@ -126,14 +126,15 @@ async function openPacket(privateKey, packet) {
   return JSON.parse(new TextDecoder().decode(pt));
 }
 
-// Open-app mode: the owner's unclaimed packets. Earlier taps may have left theirs: keep the one whose
-// session is in the callback the terminal received (the relay seals packets right after answering /w).
-async function pendingPacket(phone, session) {
+// Open-app mode: the owner's unclaimed packets. Earlier taps may have left theirs: keep the one that
+// `match`es, e.g. whose session is in the callback the terminal received (the relay seals packets
+// right after answering /w).
+async function pendingPacket(phone, match) {
   for (let i = 0; i < 40; i++) {
     const r = await call("GET", "/v1/channel/pending", { secret: phone.secret });
     for (const packet of r.body?.packets ?? []) {
       const clear = await openPacket(phone.privateKey, packet);
-      if (clear.session === session) return clear;
+      if (match(clear)) return clear;
     }
     await sleep(50);
   }
@@ -186,7 +187,7 @@ const tap = (c, p = hex(16).toUpperCase()) => call("GET", `/w?p=${p}&c=${Buffer.
 async function payment(phone, i) {
   const w = await tap(phone.cs[i]);
   const session = w.body?.callback?.split("/cb/")[1];
-  const clear = (session && (await pendingPacket(phone, session))) || {};
+  const clear = (session && (await pendingPacket(phone, (x) => x.session === session))) || {};
   const cb = (pr = "lnbc1smoke", k1 = w.body?.k1, extra = "") => call("GET", `/cb/${clear.session}?k1=${k1}&pr=${pr}${extra}`);
   return { w, clear, cb, wait: () => connect(clear.session, clear.wsToken) };
 }
@@ -386,6 +387,51 @@ async function listening() {
   ws.close();
 }
 
+// Pay links (LUD-19 payLink in a tap's answer): the payer's two calls, the phone woken up in open-app
+// mode, its invoice or its refusal back to the payer.
+async function payLinks() {
+  console.log("\n-- pay links --");
+  const info = await call("GET", "/v1/info");
+  check("/v1/info announces payLink", info.body?.payLink === true, show(info));
+  const phone = await makePhone(4);
+  await enroll(phone);
+  let r = await tap(phone.cs[0]);
+  check("a channel without pay → no payLink", r.status === 200 && r.body?.payLink === undefined, show(r));
+  r = await call("PUT", "/v1/channel", { secret: phone.secret, body: { pubkey: phone.pubkey, pay: true } });
+  check("PUT with pay: true → 200", r.status === 200, show(r));
+  const links = [(await tap(phone.cs[1])).body?.payLink ?? "", (await tap(phone.cs[2])).body?.payLink ?? ""];
+  check("tap → payLink lnurlp://<PUBLIC_HOST>/p/<token>", links.every((l) => l.startsWith(`lnurlp://${HOST}/p/`)), links[0].slice(0, 60));
+  check("two taps → two different links of one length", links[0] !== links[1] && links[0].length === links[1].length);
+  const token = links[0].split("/p/")[1] ?? "";
+  r = await call("GET", `/p/${token}`);
+  check(
+    "GET /p/<token> → the fixed payRequest (LUD-06)",
+    r.status === 200 && r.body?.tag === "payRequest" && r.body?.callback === `https://${HOST}/p/${token}/cb` && r.body?.minSendable === 1000 && r.body?.maxSendable === 100000000000 && r.body?.metadata === '[["text/plain","BoltCard"]]',
+    show(r),
+  );
+  const altered = token.slice(0, 20) + (token[20] === "A" ? "B" : "A") + token.slice(21);
+  r = await call("GET", `/p/${altered}`);
+  check("altered link → 404", r.status === 404, show(r));
+  r = await call("GET", `/p/${token}/cb?amount=999`);
+  check("amount under 1 sat → 400", r.status === 400, show(r));
+
+  const channel = createHash("sha256").update(Buffer.from(phone.secret, "hex")).digest("hex");
+  for (const [answer, expected] of [
+    [{ pr: "lnbc210n1smoke" }, { pr: "lnbc210n1smoke", routes: [] }],
+    [{ ok: false, reason: "This card cannot receive for now." }, { status: "ERROR", reason: "This card cannot receive for now." }],
+  ]) {
+    const pending = call("GET", `/p/${token}/cb?amount=21000`);
+    const clear = (await pendingPacket(phone, (x) => x.kind === "pay")) ?? {};
+    check("callback → pay packet {kind,channel,session,wsToken,relay} for the channel", clear.channel === channel && clear.relay === HOST && /^[0-9a-f]{32}$/.test(clear.wsToken ?? ""), JSON.stringify(clear).slice(0, 80));
+    const p = await connect(clear.session, clear.wsToken);
+    const m = await p.next();
+    check("phone receives {pay:{amountMsat},waitMs} (at most 30 s)", m.pay?.amountMsat === 21000 && m.waitMs > 0 && m.waitMs <= 30_000, JSON.stringify(m));
+    p.ws.send(JSON.stringify(answer));
+    r = await pending;
+    check(`payer → ${JSON.stringify(expected)}`, r.status === 200 && JSON.stringify(r.body) === JSON.stringify(expected), show(r));
+  }
+}
+
 // A real notification through Expo, to a phone whose token the operator gives. Only a human sees the
 // result: the relay does not expose delivery outcomes (they end up in its hourly counters).
 async function realPush() {
@@ -407,6 +453,7 @@ try {
   await limits();
   await payments();
   await listening();
+  await payLinks();
   if (EXPO_TOKEN) await realPush();
 } catch (e) {
   check("no unexpected error", false, String(e?.stack ?? e));

@@ -17,6 +17,8 @@ export type Config = {
   rateCreatePerHour: number;
   /** Taps (GET /w) per minute and per client address (0: no limit). */
   rateTapPerMinute: number;
+  /** Requests to a pay link (GET /p/<token> and its callback) per minute and per client address (0: no limit). */
+  ratePayPerMinute: number;
   /** Proof of work required to create a channel, in leading zero bits (0: off, the default). */
   powBits: number;
   /**
@@ -25,6 +27,12 @@ export type Config = {
    * told what is left of it with the invoice (`waitMs`), and answers before.
    */
   waitMs: number;
+  /**
+   * How long a payer waits on a pay link's callback (/p/<token>/cb) for the invoice of the card's
+   * phone: the phone makes it without asking its holder. The phone is told what is left of it
+   * (`waitMs`), and answers before.
+   */
+  payWaitMs: number;
   /** How long a session created by /w stays usable before /cb arrives. */
   sessionTtlMs: number;
   /** Terminals waiting on /cb at once; beyond, /cb answers 503 busy. Bounds the memory they hold. */
@@ -86,8 +94,10 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     rateChannelPerMinute: int(env.RATE_CHANNEL_PER_MINUTE, 120, "RATE_CHANNEL_PER_MINUTE"),
     rateCreatePerHour: int(env.RATE_CREATE_PER_HOUR, 30, "RATE_CREATE_PER_HOUR"),
     rateTapPerMinute: int(env.RATE_TAP_PER_MINUTE, 100, "RATE_TAP_PER_MINUTE"),
+    ratePayPerMinute: int(env.RATE_PAY_PER_MINUTE, 100, "RATE_PAY_PER_MINUTE"),
     powBits: Math.min(int(env.CHANNEL_POW_BITS, 0, "CHANNEL_POW_BITS"), 32),
     waitMs: 65_000,
+    payWaitMs: 30_000,
     sessionTtlMs: 60_000,
     maxWaiting: 2_000,
     maxWaitingPerAddress: int(env.WAITING_MAX_PER_ADDRESS, 200, "WAITING_MAX_PER_ADDRESS"),

@@ -12,7 +12,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { openDb } from "../src/db.ts";
-import { b64url, call, connect, enroll, fetchPacket, hex, invoiceOf, makePhone, open, type Phone, sleep, start, type Started, tap } from "./helpers.ts";
+import { b64url, call, connect, enroll, entries, fetchPacket, hex, invoiceOf, makePhone, open, type Phone, sleep, start, type Started, tap } from "./helpers.ts";
 
 /** A phone's listening token (32 random bytes, hex) and what its channels hold of it. */
 function listeningToken() {
@@ -485,16 +485,123 @@ describe("database schema", () => {
   test("a database of another schema is refused, and left as it was", () => {
     const dir = mkdtempSync(join(tmpdir(), "relay-schema-"));
     try {
-      for (const version of [2, 4]) {
+      for (const version of [2, 5]) {
         const path = join(dir, `${version}.sqlite`);
         const other = new DatabaseSync(path);
         other.exec(`CREATE TABLE channels (id BLOB PRIMARY KEY) WITHOUT ROWID; PRAGMA user_version = ${version}`);
         other.close();
-        assert.throws(() => openDb(path), new RegExp(`database schema ${version} is not this relay's \\(3\\)`));
+        assert.throws(() => openDb(path), new RegExp(`database schema ${version} is not this relay's \\(4\\)`));
         const check = new DatabaseSync(path);
         assert.equal((check.prepare("PRAGMA user_version").get() as { user_version: number }).user_version, version);
         check.close();
       }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  // Schema 3, as relay 1.0 creates it (src/db.ts of v1.0.1), byte for byte.
+  const SCHEMA_3 = `
+CREATE TABLE channels (
+  id         BLOB PRIMARY KEY,     -- SHA-256 of the 32-byte channel secret held by the phone
+  pubkey     BLOB NOT NULL,        -- phone's P-256 public key, uncompressed (65 bytes)
+  next_idx   INTEGER NOT NULL,     -- index given to the next uploaded fingerprint
+  active_day INTEGER NOT NULL,     -- day (Unix time / 86400) of the last tap or owner update
+  push_epoch INTEGER NOT NULL DEFAULT 0, -- random at creation, bumped by each POST or PATCH of hashes
+  push_off   INTEGER NOT NULL DEFAULT 0, -- 1 once Expo reports the token unregistered, until the next upload
+  listen     BLOB                  -- SHA-256 of the phone's 32-byte listening token, or NULL
+) WITHOUT ROWID;
+CREATE TABLE hashes (
+  hash    BLOB NOT NULL,           -- SHA-256(c)[0..16) of an upcoming tap
+  channel BLOB NOT NULL,
+  idx     INTEGER NOT NULL,        -- upload order; a tap erases its fingerprint and every earlier one
+  token   BLOB,                    -- the phone's push token, sealed with a key derived from this tap's c
+  PRIMARY KEY (hash, channel)      -- two cards MAY share a fingerprint: the tap is refused as ambiguous
+) WITHOUT ROWID;
+CREATE INDEX hashes_channel_idx ON hashes (channel, idx);
+CREATE INDEX channels_active_day ON channels (active_day);
+-- Partial: most channels have no listening phone.
+CREATE INDEX channels_listen ON channels (listen) WHERE listen IS NOT NULL;
+`;
+
+  /** A schema 3 database holding `phone`'s channel and its fingerprints, as relay 1.0 writes them. */
+  async function v3(path: string, phone: Phone, listen: Buffer | null) {
+    const db = new DatabaseSync(path);
+    db.exec("PRAGMA journal_mode = WAL");
+    db.exec(SCHEMA_3);
+    db.exec("PRAGMA user_version = 3");
+    const id = createHash("sha256").update(Buffer.from(phone.secret, "hex")).digest();
+    const day = Math.floor(Date.now() / 86_400_000);
+    db.prepare("INSERT INTO channels (id, pubkey, next_idx, active_day, push_epoch, listen) VALUES (?, ?, ?, ?, ?, ?)").run(id, Buffer.from(phone.pubkey, "base64url"), phone.cs.length, day, 7, listen);
+    const insert = db.prepare("INSERT INTO hashes (hash, channel, idx, token) VALUES (?, ?, ?, ?)");
+    for (const [i, e] of (await entries(phone)).entries()) insert.run(Buffer.from(e.h, "base64url"), id, i, Buffer.from(e.t!, "base64url"));
+    db.close();
+  }
+
+  const columns = (path: string, table: string) => {
+    const db = new DatabaseSync(path);
+    try {
+      return db.prepare(`PRAGMA table_info(${table})`).all().map((c) => JSON.stringify(c));
+    } finally {
+      db.close();
+    }
+  };
+
+  test("a database of schema 3 (relay 1.0) is brought to 4: its channels kept, without pay links, and served", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "relay-schema-"));
+    try {
+      const path = join(dir, "relay.sqlite");
+      const phone = await makePhone(3);
+      const { hash } = listeningToken();
+      await v3(path, phone, Buffer.from(hash, "base64url"));
+      const db = openDb(path);
+      const key = db.payLinkKey;
+      assert.equal(key.length, 32);
+      assert.deepEqual(db.state(createHash("sha256").update(Buffer.from(phone.secret, "hex")).digest()), { pending: 3, nextIdx: 3 });
+      assert.equal(db.listening(Buffer.from(hash, "base64url")), 1);
+      db.close();
+      const fresh = join(dir, "fresh.sqlite");
+      openDb(fresh).close();
+      for (const table of ["channels", "hashes", "secrets"]) assert.deepEqual(columns(path, table), columns(fresh, table), `${table} as a new database's`);
+      const raw = new DatabaseSync(path);
+      assert.equal((raw.prepare("PRAGMA user_version").get() as { user_version: number }).user_version, 4);
+      assert.deepEqual(raw.prepare("SELECT pay, push_epoch FROM channels").all().map((r) => ({ ...r })), [{ pay: 0, push_epoch: 7 }]);
+      raw.close();
+      assert.ok(openDb(path).payLinkKey.equals(key), "the key is drawn once");
+
+      const r = await start({ dbPath: path });
+      try {
+        const w = await tap(r.base, phone.cs[0]!);
+        assert.equal(w.status, 200);
+        assert.equal(w.body.payLink, undefined, "no pay link until the phone asks for one");
+        const [push] = await r.fake.waitFor("/send");
+        assert.equal(push!.body[0].to, phone.pushToken, "its sealed push tokens still open");
+        assert.equal((await call(r.base, "PUT", "/v1/channel", { secret: phone.secret, body: { pubkey: phone.pubkey, pay: true } })).status, 200);
+        assert.match((await tap(r.base, phone.cs[1]!)).body.payLink, /^lnurlp:\/\/relay\.test\/p\//);
+      } finally {
+        await r.stop();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("a migration that fails leaves the database of schema 3 as it was", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "relay-schema-"));
+    try {
+      const path = join(dir, "relay.sqlite");
+      const phone = await makePhone(1);
+      await v3(path, phone, null);
+      // A table in the way of the migration's last statement.
+      const db = new DatabaseSync(path);
+      db.exec("CREATE TABLE secrets (x)");
+      db.close();
+      const before = columns(path, "channels");
+      assert.throws(() => openDb(path), /secrets already exists/);
+      const check = new DatabaseSync(path);
+      assert.equal((check.prepare("PRAGMA user_version").get() as { user_version: number }).user_version, 3);
+      check.close();
+      assert.deepEqual(columns(path, "channels"), before, "no pay column");
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

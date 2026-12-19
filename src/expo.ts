@@ -18,8 +18,9 @@ export const NOTIFICATION_TITLE = "sattle.me";
 const MAX_PAYLOAD = 4096;
 
 type Ticket = { status?: unknown; id?: unknown; details?: { error?: unknown } };
-// What a ticket remembers until its receipt: the channel and its push epoch at the tap. Not the token.
-type Sent = { channel: Buffer; epoch: number; at: number };
+// What a ticket remembers until its receipt: the channel and its push epoch at the tap (null: a push
+// whose DeviceNotRegistered stops nothing). Not the token.
+type Sent = { channel: Buffer | null; epoch: number; at: number };
 
 // Expo push token, as returned by getExpoPushTokenAsync: ExponentPushToken[…] (or ExpoPushToken[…]).
 export const isExpoPushToken = (t: string) => /^Expo(?:nent)?PushToken\[[\x21-\x5a\x5c\x5e-\x7e]{1,256}\]$/.test(t);
@@ -99,8 +100,11 @@ export function createExpo(opts: ExpoOptions) {
     tickets.set(id, sent);
   }
 
-  /** Sends one wake-up. Never throws: every outcome ends up in a counter. */
-  async function notify(channel: Buffer, epoch: number, token: string, packet: Packet): Promise<void> {
+  /**
+   * Sends one wake-up. Never throws: every outcome ends up in a counter. `channel` null: the token
+   * may be stale (a pay link's), so its DeviceNotRegistered is only counted.
+   */
+  async function notify(channel: Buffer | null, epoch: number, token: string, packet: Packet): Promise<void> {
     const body = JSON.stringify([wakeMessage(token, packet)]);
     if (Buffer.byteLength(body) > MAX_PAYLOAD) return stats.count("push.too_big");
     const r = await post("/send", body);
@@ -116,7 +120,7 @@ export function createExpo(opts: ExpoOptions) {
     }
     const code = errorCode(ticket);
     stats.count(`push.${code}`);
-    if (code === "DeviceNotRegistered") opts.onUnregistered(channel, epoch);
+    if (code === "DeviceNotRegistered" && channel) opts.onUnregistered(channel, epoch);
   }
 
   let checking: Promise<void> | undefined;
@@ -152,7 +156,7 @@ export function createExpo(opts: ExpoOptions) {
       else {
         const code = errorCode(receipt);
         stats.count(`receipt.${code}`);
-        if (code === "DeviceNotRegistered") opts.onUnregistered(sent.channel, sent.epoch);
+        if (code === "DeviceNotRegistered" && sent.channel) opts.onUnregistered(sent.channel, sent.epoch);
       }
     }
   }

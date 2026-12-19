@@ -67,13 +67,17 @@ describe("the wake-up notification", () => {
     }
   });
 
-  test("the largest message (PUBLIC_HOST of 253 characters, longest token) stays under 4 KiB", async () => {
+  test("the largest message (PUBLIC_HOST of 253 characters, longest token) stays under 4 KiB, a tap's or a pay link's", async () => {
     const host = Array.from({ length: 4 }, () => "a".repeat(63)).join(".").slice(0, 253);
     const { publicKey } = await crypto.subtle.generateKey({ name: "ECDH", namedCurve: "P-256" }, true, ["deriveBits"]);
     const pk = new Uint8Array(await crypto.subtle.exportKey("raw", publicKey));
-    const plaintext = JSON.stringify({ p: "F".repeat(32), c: "F".repeat(16), session: "f".repeat(32), wsToken: "f".repeat(32), relay: host });
-    const body = JSON.stringify([wakeMessage(`ExponentPushToken[${"x".repeat(256)}]`, await seal(pk, plaintext))]);
-    assert.ok(Buffer.byteLength(body) < 4096, `${Buffer.byteLength(body)} bytes`);
+    for (const plaintext of [
+      JSON.stringify({ p: "F".repeat(32), c: "F".repeat(16), session: "f".repeat(32), wsToken: "f".repeat(32), relay: host }),
+      JSON.stringify({ kind: "pay", channel: "f".repeat(64), session: "f".repeat(32), wsToken: "f".repeat(32), relay: host }),
+    ]) {
+      const body = JSON.stringify([wakeMessage(`ExponentPushToken[${"x".repeat(256)}]`, await seal(pk, plaintext))]);
+      assert.ok(Buffer.byteLength(body) < 4096, `${Buffer.byteLength(body)} bytes`);
+    }
   });
 });
 

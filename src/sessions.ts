@@ -1,24 +1,36 @@
 // In-memory pairing of one payment: the terminal on /cb/<session> (HTTP, LUD-03 callback) and the
 // phone on /wait/<session> (WebSocket). Sessions are created by /w, used once, and never written to
 // disk: a restart ends them cleanly ("relay restarting") and the cardholder taps again.
+// A pay link's callback (/p/<token>/cb) pairs the same way its payer, who waits for the phone's
+// invoice, and the phone: a "pay" session, created waiting.
 import type { WebSocket } from "ws";
 import type { Packet } from "./crypto.ts";
 
-export type Result = { status: number; body: { status: "OK" } | { status: "ERROR"; reason: string } };
+export type Result = {
+  status: number;
+  body: { status: "OK" } | { status: "ERROR"; reason: string } | { pr: string; routes: [] };
+};
 /** The terminal's invoice, with the payee proof it may add (LUD-06 metadata, LUD-21 verify URL). */
 export type Invoice = { pr: string; metadata?: string; verify?: string };
+/** The longest invoice carried, either way. */
+const MAX_INVOICE = 2048;
+export const isInvoice = (pr: unknown): pr is string => typeof pr === "string" && pr.length <= MAX_INVOICE && /^ln/i.test(pr);
 /**
- * A terminal waiting on /cb: its invoice for the phone, until when it waits (performance.now()), and
- * its address unit (an opaque tag).
+ * A terminal (or a payer) waiting: what the phone is sent, until when it waits (performance.now()),
+ * and its address unit (an opaque tag).
  */
 type Waiting = {
-  invoice: Invoice & { k1: string };
+  /** The terminal's invoice ({pr, k1, metadata?, verify?}), or the payer's request ({pay}). */
+  request: Record<string, unknown>;
   until: number;
   unit: string;
   resolve: (r: Result) => void;
   timer: NodeJS.Timeout;
 };
 export type Session = {
+  /** "tap": created by /w, answered on /cb. "pay": created by a pay link's callback, waiting. */
+  kind: "tap" | "pay";
+  /** Empty for a pay session. */
   k1: string;
   wsToken: string;
   /** Hex channel id, to withdraw the session's unclaimed wake-up packet. */
@@ -64,19 +76,19 @@ export const declined = (reason: unknown): Result => {
   return { status: 200, body: { status: "ERROR", reason: cut } };
 };
 
-/** How a session ended for its terminal, as counted (session.ok, session.declined…). */
+/** How a session ended for its terminal, as counted (session.ok, session.declined…; pay.ok…). */
 type Outcome = "ok" | "declined" | "disconnected" | "timeout" | "restarting";
 
 /**
- * What the phone receives: the terminal's invoice as is (absent fields are left out), and how many
- * milliseconds the terminal still waits for the answer (`waitMs`), as of the moment it is sent: a
- * phone that connects late has less time. The phone answers within it, or not at all: a payment
- * that leaves after the terminal stopped waiting would be paid while the terminal shows a failure.
+ * What the phone receives: the terminal's invoice as is (absent fields are left out), or the payer's
+ * request, and how many milliseconds the terminal still waits for the answer (`waitMs`), as of the
+ * moment it is sent: a phone that connects late has less time. The phone answers within it, or not
+ * at all: a payment that leaves after the terminal stopped waiting would be paid while the terminal
+ * shows a failure.
  */
-const invoiceMessage = ({ invoice: { pr, k1, metadata, verify }, until }: Waiting) =>
-  JSON.stringify({ pr, k1, metadata, verify, waitMs: Math.max(0, Math.floor(until - performance.now())) });
+const requestMessage = ({ request, until }: Waiting) => JSON.stringify({ ...request, waitMs: Math.max(0, Math.floor(until - performance.now())) });
 
-export function createSessions(opts: { waitMs: number; sessionTtlMs: number; count?: (name: string) => void }) {
+export function createSessions(opts: { waitMs: number; payWaitMs: number; sessionTtlMs: number; count?: (name: string) => void }) {
   const count = opts.count ?? (() => {});
   const sessions = new Map<string, Session>();
   // Wake-up packets not yet claimed, per channel: what an open app can fetch without a notification.
@@ -115,7 +127,7 @@ export function createSessions(opts: { waitMs: number; sessionTtlMs: number; cou
     add(perChannel, s.channel, -1);
     add(perUnit, unit, -1);
     s.done = true;
-    count(`session.${outcome}`);
+    count(`${s.kind === "pay" ? "pay" : "session"}.${outcome}`);
     resolve(r);
   };
 
@@ -134,6 +146,52 @@ export function createSessions(opts: { waitMs: number; sessionTtlMs: number; cou
     } catch {}
   };
 
+  const make = (id: string, init: Pick<Session, "kind" | "k1" | "wsToken" | "channel">): Session => {
+    const s: Session = {
+      ...init,
+      done: false,
+      offerOpen: true,
+      expiry: setTimeout(() => drop(id, "expired"), opts.sessionTtlMs),
+      offerExpiry: setTimeout(() => {
+        s.offerOpen = false;
+        unclaim(s, id);
+      }, opts.sessionTtlMs),
+    };
+    sessions.set(id, s);
+    return s;
+  };
+
+  /**
+   * Waits up to `ms` for the phone's answer to `request`, sent now if its socket is open, else when
+   * it connects (with what is left of the wait); then closes the socket.
+   */
+  const answer = async (id: string, s: Session, request: Waiting["request"], unit: string, ms: number): Promise<Result> => {
+    // The session lives `ms` more (+1 s so that the timeout answers first).
+    clearTimeout(s.expiry);
+    s.expiry = setTimeout(() => drop(id, "expired"), ms + 1000);
+    // The executor runs synchronously: `waiting` is set before any other request is handled.
+    const result = await new Promise<Result>((resolve) => {
+      const waiting: Waiting = {
+        request,
+        until: performance.now() + ms,
+        unit,
+        resolve,
+        timer: setTimeout(() => settle(s, lnError(), "timeout"), ms),
+      };
+      s.waiting = waiting;
+      terminalsWaiting++;
+      add(perChannel, s.channel, 1);
+      add(perUnit, unit, 1);
+      if (s.ws && s.ws.readyState === s.ws.OPEN) s.ws.send(requestMessage(waiting));
+    });
+    unclaim(s, id);
+    try {
+      s.ws?.close(1000);
+    } catch {}
+    s.ws = undefined;
+    return result;
+  };
+
   return {
     get: (id: string) => sessions.get(id),
     get size() {
@@ -149,17 +207,7 @@ export function createSessions(opts: { waitMs: number; sessionTtlMs: number; cou
     waitingFrom: (unit: string) => perUnit.get(unit) ?? 0,
 
     create(id: string, init: { k1: string; wsToken: string; channel: string }): void {
-      const s: Session = {
-        ...init,
-        done: false,
-        offerOpen: true,
-        expiry: setTimeout(() => drop(id, "expired"), opts.sessionTtlMs),
-        offerExpiry: setTimeout(() => {
-          s.offerOpen = false;
-          unclaim(s, id);
-        }, opts.sessionTtlMs),
-      };
-      sessions.set(id, s);
+      make(id, { kind: "tap", ...init });
     },
 
     /** Keeps the sealed packet for the channel owner while the session is alive and unclaimed. */
@@ -188,24 +236,27 @@ export function createSessions(opts: { waitMs: number; sessionTtlMs: number; cou
       s.ws = ws;
       s.held = false;
       unclaim(s, id);
-      if (s.waiting) ws.send(invoiceMessage(s.waiting));
+      if (s.waiting) ws.send(requestMessage(s.waiting));
       ws.on("message", (raw) => {
         if (s.ws !== ws || s.done) return;
-        let reply: { ok?: unknown; reason?: unknown; hold?: unknown };
+        let reply: { ok?: unknown; reason?: unknown; hold?: unknown; pr?: unknown };
         try {
           reply = JSON.parse(String(raw));
         } catch {
           return;
         }
         // The phone hands the session over (an iPhone's notification service extension, to the
-        // app its holder opens): before or after the terminal's invoice, until it answers.
+        // app its holder opens): before or after the terminal's invoice, until it answers. Not a
+        // pay session: its payer cannot wait for an app to be opened.
         if (reply?.hold === true) {
-          s.held = true;
+          if (s.kind === "tap") s.held = true;
           return;
         }
         if (!s.waiting) return;
-        if (reply?.ok === true) settle(s, OK, "ok");
-        else if (reply?.ok === false) settle(s, declined(reply.reason), "declined");
+        if (reply?.ok === false) settle(s, declined(reply.reason), "declined");
+        else if (s.kind === "tap" && reply?.ok === true) settle(s, OK, "ok");
+        // The phone's invoice goes to the payer as it is: the relay does not read it.
+        else if (s.kind === "pay" && isInvoice(reply?.pr)) settle(s, { status: 200, body: { pr: reply.pr, routes: [] } }, "ok");
       });
       const gone = () => {
         if (s.ws !== ws) return;
@@ -231,32 +282,18 @@ export function createSessions(opts: { waitMs: number; sessionTtlMs: number; cou
      * neither waiting nor done. The relay checks nothing of the payee proof: the phone does, against
      * the service that issued the invoice.
      */
-    async callback(id: string, { pr, metadata, verify }: Invoice, unit: string): Promise<Result> {
+    callback(id: string, { pr, metadata, verify }: Invoice, unit: string): Promise<Result> {
       const s = sessions.get(id)!;
-      // The session lives waitMs more (+1 s so that the timeout answers first).
-      clearTimeout(s.expiry);
-      s.expiry = setTimeout(() => drop(id, "expired"), opts.waitMs + 1000);
-      // The executor runs synchronously: `waiting` is set before any other request is handled.
-      const result = await new Promise<Result>((resolve) => {
-        const waiting: Waiting = {
-          invoice: { pr, k1: s.k1, metadata, verify },
-          until: performance.now() + opts.waitMs,
-          unit,
-          resolve,
-          timer: setTimeout(() => settle(s, lnError(), "timeout"), opts.waitMs),
-        };
-        s.waiting = waiting;
-        terminalsWaiting++;
-        add(perChannel, s.channel, 1);
-        add(perUnit, unit, 1);
-        if (s.ws && s.ws.readyState === s.ws.OPEN) s.ws.send(invoiceMessage(waiting));
-      });
-      unclaim(s, id);
-      try {
-        s.ws?.close(1000);
-      } catch {}
-      s.ws = undefined;
-      return result;
+      return answer(id, s, { pr, k1: s.k1, metadata, verify }, unit, opts.waitMs);
+    },
+
+    /**
+     * A payer's request to a pay link: a session created waiting payWaitMs for the phone's invoice,
+     * `{"pay":{"amountMsat"}}` sent to the phone when it connects. The phone answers `{"pr"}` (an
+     * invoice) or `{"ok":false,"reason"}`; its socket closing without an answer fails the payer at once.
+     */
+    pay(id: string, init: { wsToken: string; channel: string }, amountMsat: number, unit: string): Promise<Result> {
+      return answer(id, make(id, { kind: "pay", k1: "", ...init }), { pay: { amountMsat } }, unit, opts.payWaitMs);
     },
 
     /** Graceful shutdown: every waiting terminal gets a JSON answer, not a cut connection. */
