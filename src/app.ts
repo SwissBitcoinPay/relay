@@ -1,6 +1,7 @@
 // HTTP surface of the relay: channel management for the phone (/v1/channel*), the two LUD-03
-// calls of the terminal (/w, /cb/<session>) and the phone's WebSockets (/wait/<session>, and
-// /v1/listen for a phone that receives its wake-ups through its own connection).
+// calls of the terminal (/w, /cb/<session>), the two LUD-06 calls of a pay link's payer (/p/<token>,
+// /p/<token>/cb) and the phone's WebSockets (/wait/<session>, and /v1/listen for a phone that
+// receives its wake-ups through its own connection).
 import Fastify, { type FastifyReply, type FastifyRequest } from "fastify";
 import websocket from "@fastify/websocket";
 import { readFileSync } from "node:fs";
@@ -11,13 +12,16 @@ import {
   fromB64url,
   fromB64urlRange,
   listenIdFromAuth,
+  openPayLink,
   openToken,
+  type Packet,
   powValid,
   randomHex,
   sameSecret,
   SEALED_TOKEN_MAX,
   SEALED_TOKEN_MIN,
   seal,
+  sealPayLink,
   tapHash,
 } from "./crypto.ts";
 import { openDb, type Entry } from "./db.ts";
@@ -25,7 +29,7 @@ import { createExpo, isExpoPushToken, type ExpoOptions } from "./expo.ts";
 import { clientUnit, createLimiter, createUnitTag } from "./limits.ts";
 import { createListeners } from "./listeners.ts";
 import { log } from "./log.ts";
-import { createSessions, lnError, type Result } from "./sessions.ts";
+import { createSessions, isInvoice, lnError, type Result } from "./sessions.ts";
 import { createStats } from "./stats.ts";
 
 const VERSION = (JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as { version: string }).version;
@@ -54,6 +58,18 @@ const MAX_WAITING_PER_CHANNEL = 3;
 // escapes; measured), hence config.maxWaiting.
 const MAX_SESSIONS = 50_000;
 const INACTIVE_DAYS = 3 * 365; // channels with neither tap nor owner update are erased after this (3 years)
+/**
+ * The LUD-06 metadata of every pay link, the same for all: it names no card, no holder, no relay. The
+ * phone commits its invoice to its SHA-256 (description hash) without asking the relay, and its app
+ * recognises a payment received through a link by that hash. Never changes.
+ */
+export const PAY_LINK_METADATA = '[["text/plain","BoltCard"]]';
+/** How long a pay link works after its tap: a terminal may refund without the card. */
+export const PAY_LINK_TTL_SECONDS = 3_600;
+// A link's payer wakes the phone (an iPhone shows a notification each time): bounded per channel.
+const PAY_CALLBACKS_PER_CHANNEL_PER_HOUR = 6;
+// The longest pay link token, in base64url characters (crypto.ts: 367 bytes), as a path parameter.
+const MAX_PARAM = 512;
 const SESSION = /^[0-9a-f]{32}$/;
 const HEX16 = /^[0-9a-fA-F]{16}$/; // c: 8 bytes
 const HEX32 = /^[0-9a-fA-F]{32}$/; // p: 16 bytes, and wsToken
@@ -93,6 +109,8 @@ export async function buildApp(config: Config, deps: Deps = {}) {
   const perChannelTaps = createLimiter({ max: TAPS_PER_CHANNEL_PER_MINUTE, windowMs: 60_000, now });
   const perAddressTaps = createLimiter({ max: config.rateTapPerMinute, windowMs: 60_000, now });
   const perAddressListens = createLimiter({ max: config.rateListenPerMinute, windowMs: 60_000, now });
+  const perAddressPay = createLimiter({ max: config.ratePayPerMinute, windowMs: 60_000, now });
+  const payCallbacks = createLimiter({ max: PAY_CALLBACKS_PER_CHANNEL_PER_HOUR, windowMs: 3_600_000, now });
   const listenChanges = createLimiter({ max: LISTEN_CHANGES_PER_CHANNEL_PER_HOUR, windowMs: 3_600_000, now });
   // The address unit of what stays open (listening sockets, terminals waiting on /cb), as a tag.
   const unitTag = createUnitTag();
@@ -103,7 +121,13 @@ export async function buildApp(config: Config, deps: Deps = {}) {
 
   // No automatic HEAD routes: a HEAD on /w would consume a tap like a GET.
   // No access log (logger off). The client address is read only to apply the limits below.
-  const app = Fastify({ logger: false, exposeHeadRoutes: false, bodyLimit: BODY_LIMIT, trustProxy: config.trustProxy });
+  const app = Fastify({
+    logger: false,
+    exposeHeadRoutes: false,
+    bodyLimit: BODY_LIMIT,
+    trustProxy: config.trustProxy,
+    routerOptions: { maxParamLength: MAX_PARAM },
+  });
   await app.register(websocket, { options: { maxPayload: WS_MAX_PAYLOAD } });
   app.removeContentTypeParser("text/plain"); // JSON only
 
@@ -125,12 +149,14 @@ export async function buildApp(config: Config, deps: Deps = {}) {
   app.get("/healthz", async () => ({ ok: true }));
   // powBits appears only when the reserved proof of work is switched on. `listen`: this relay
   // serves /v1/listen, with a heartbeat every heartbeatSeconds. `handOver`: a phone's socket on
-  // /wait may hand its session over to the next one (`{"hold":true}`, sessions.ts).
+  // /wait may hand its session over to the next one (`{"hold":true}`, sessions.ts). `payLink`: a
+  // channel may ask for a pay link with each tap (PUT /v1/channel `pay`).
   app.get("/v1/info", async () => ({
     protocol: PROTOCOL,
     version: VERSION,
     listen: { heartbeatSeconds: Math.round(config.listenHeartbeatMs / 1000) },
     handOver: true,
+    payLink: true,
     ...(config.powBits > 0 ? { powBits: config.powBits } : {}),
   }));
 
@@ -169,9 +195,11 @@ export async function buildApp(config: Config, deps: Deps = {}) {
   app.put("/v1/channel", async (req, reply) => {
     const id = owner(req, reply);
     if (!id) return reply;
-    const body = (req.body ?? {}) as { pubkey?: unknown; pushToken?: unknown; listen?: unknown };
+    const body = (req.body ?? {}) as { pubkey?: unknown; pushToken?: unknown; listen?: unknown; pay?: unknown };
     // The push token never travels in clear: it comes sealed with each fingerprint.
     if (body.pushToken !== undefined) return fail(reply, 400);
+    // Whether taps get a pay link; absent leaves it as it was (off at creation).
+    if (body.pay !== undefined && typeof body.pay !== "boolean") return fail(reply, 400);
     const pubkey = await decodePubkey(body.pubkey);
     if (!pubkey) return fail(reply, 400);
     // The phone's listening token, as its SHA-256 (the relay never gets the token before /v1/listen);
@@ -193,7 +221,7 @@ export async function buildApp(config: Config, deps: Deps = {}) {
       const wait = listenChanges.hit(id);
       if (wait) return tooMany(reply, wait, "listen_change");
     }
-    const outcome = db.putChannel(id, pubkey, now(), listen);
+    const outcome = db.putChannel(id, pubkey, now(), listen, body.pay);
     if (changes) releaseListen(before);
     stats.count(`channel.${outcome}`);
     return reply.code(outcome === "created" ? 201 : 200).send(db.state(id));
@@ -260,6 +288,32 @@ export async function buildApp(config: Config, deps: Deps = {}) {
     return { status: "OK" };
   });
 
+  // Wakes the phone without making the caller wait: the packet, sealed for `pubkey`, is offered in
+  // open-app mode first (available even if the notification is lost), sent to the phone's listening
+  // socket, then pushed (`push`). Awaited before the process exits.
+  const wake = (pubkey: Buffer, plaintext: string, session: string, listen: Buffer | null, push: (packet: Packet) => Promise<unknown>) => {
+    const job: Promise<void> = seal(pubkey, plaintext)
+      .then(async (packet) => {
+        sessions.offer(session, packet);
+        // A phone that listens gets it at once, and the push as well (each session is taken once).
+        if (listen) stats.count(listeners.deliver(listen.toString("hex"), packet) ? "listen.delivered" : "listen.absent");
+        await push(packet);
+      })
+      .catch(() => stats.count("wake.error"))
+      .finally(() => inflight.delete(job));
+    inflight.add(job);
+  };
+
+  // What the waits for the phone's answer (/cb, /p/<token>/cb) leave room for: overall (a memory
+  // guard), per channel (a holder of channels cannot fill every place), per address unit. The
+  // counter's suffix of the cap reached, or undefined.
+  const busy = (channel: string, unit: string) => {
+    if (sessions.terminalsWaiting >= config.maxWaiting) return "busy";
+    if (sessions.waitingFor(channel) >= MAX_WAITING_PER_CHANNEL) return "busy_channel";
+    if (config.maxWaitingPerAddress > 0 && sessions.waitingFrom(unit) >= config.maxWaitingPerAddress) return "busy_address";
+    return undefined;
+  };
+
   // --- terminal (LUD-03). These paths are written in the cards: they never change. -----------------
 
   app.get("/w", async (req, reply) => {
@@ -287,24 +341,24 @@ export async function buildApp(config: Config, deps: Deps = {}) {
     const wsToken = randomHex(16);
     const channel = tap.channel.toString("hex");
     sessions.create(session, { k1, wsToken, channel });
+    const { sealedToken, epoch, listen } = tap;
+    // Only this tap's c opens the token; it is used for this push (and sealed into this tap's pay
+    // link) and forgotten.
+    const pushToken = sealedToken && openToken(c, sealedToken).then((t) => (t && isExpoPushToken(t) ? t : undefined));
     // Never awaited here: the phone is woken up (its listening socket, Expo Push) while the terminal
     // builds its invoice.
     const plaintext = JSON.stringify({ p, c, session, wsToken, relay: config.publicHost });
-    const { sealedToken, epoch, listen } = tap;
-    const job: Promise<void> = seal(tap.pubkey, plaintext)
-      .then(async (packet) => {
-        sessions.offer(session, packet); // open-app mode first: available even if the notification is lost
-        // A phone that listens gets it at once, and the push as well (each session is taken once).
-        if (listen) stats.count(listeners.deliver(listen.toString("hex"), packet) ? "listen.delivered" : "listen.absent");
-        if (!sealedToken) return stats.count("push.no_token");
-        // Only this tap's c opens the token; it is used for this push and forgotten.
-        const token = await openToken(c, sealedToken);
-        if (!token || !isExpoPushToken(token)) return stats.count("push.bad_token");
-        return expo.notify(tap.channel, epoch, token, packet);
-      })
-      .catch(() => stats.count("wake.error"))
-      .finally(() => inflight.delete(job));
-    inflight.add(job);
+    wake(tap.pubkey, plaintext, session, listen, async (packet) => {
+      if (!pushToken) return stats.count("push.no_token");
+      const token = await pushToken;
+      if (!token) return stats.count("push.bad_token");
+      return expo.notify(tap.channel, epoch, token, packet);
+    });
+    // A channel that asked for it gets a pay link with each tap: its token holds what waking the
+    // phone needs, so that the relay keeps nothing of the tap (crypto.ts sealPayLink).
+    const payLink =
+      tap.pay &&
+      sealPayLink(db.payLinkKey, { channel: tap.channel, expiresAt: Math.floor(now() / 1000) + PAY_LINK_TTL_SECONDS, pushToken: (await pushToken) ?? null });
 
     return {
       tag: "withdrawRequest",
@@ -317,6 +371,8 @@ export async function buildApp(config: Config, deps: Deps = {}) {
       defaultDescription: "",
       // Extension: /cb also takes `metadata` and `verify`, which the phone uses to check the payee.
       payeeProof: true,
+      // LUD-19: a raw LUD-17 link with which the terminal can send money to the card, this tap's own.
+      ...(payLink ? { payLink: `lnurlp://${config.publicHost}/p/${payLink}` } : {}),
     };
   });
 
@@ -328,34 +384,90 @@ export async function buildApp(config: Config, deps: Deps = {}) {
     if (
       typeof k1 !== "string" ||
       k1.length > 256 ||
-      typeof pr !== "string" ||
-      pr.length > 2048 ||
-      !/^ln/i.test(pr) ||
+      !isInvoice(pr) ||
       !optional(metadata, MAX_METADATA) ||
       !optional(verify, MAX_VERIFY, /^https:\/\//i)
     ) {
       return fail(reply, 400);
     }
     const s = sessions.get(id);
-    if (!s) return fail(reply, 404);
+    if (!s || s.kind !== "tap") return fail(reply, 404);
     if (!sameSecret(k1.toLowerCase(), s.k1)) return fail(reply, 400);
     if (s.waiting || s.done) return fail(reply, 409);
-    // Memory guard: refused before anything changes, so the terminal may call again.
-    if (sessions.terminalsWaiting >= config.maxWaiting) {
-      stats.count("cb.busy");
-      return fail(reply, 503);
-    }
-    // The same, per channel and per client address: a holder of channels cannot fill every place.
-    if (sessions.waitingFor(s.channel) >= MAX_WAITING_PER_CHANNEL) {
-      stats.count("cb.busy_channel");
-      return fail(reply, 503);
-    }
+    // Refused before anything changes, so the terminal may call again.
     const unit = unitTag(req.ip);
-    if (config.maxWaitingPerAddress > 0 && sessions.waitingFrom(unit) >= config.maxWaitingPerAddress) {
-      stats.count("cb.busy_address");
+    const full = busy(s.channel, unit);
+    if (full) {
+      stats.count(`cb.${full}`);
       return fail(reply, 503);
     }
     return send(reply, await sessions.callback(id, { pr, metadata, verify }, unit));
+  });
+
+  // --- payer of a pay link (LUD-06, reached from the LUD-19 payLink of a tap) -----------------------
+
+  // The link's channel, while the link has not expired and the channel still takes links; or a 404.
+  const linked = (req: FastifyRequest, reply: FastifyReply) => {
+    const link = openPayLink(db.payLinkKey, (req.params as { token: string }).token, Math.floor(now() / 1000));
+    const channel = link && db.payChannel(link.channel);
+    if (link && channel?.pay) return { link, channel };
+    stats.count("pay.unknown");
+    fail(reply, 404);
+    return undefined;
+  };
+
+  // Per client address, before anything else is read: both calls of a link count.
+  const payAddress = (req: FastifyRequest, reply: FastifyReply) => {
+    const wait = perAddressPay.hit(clientUnit(req.ip));
+    if (wait) tooMany(reply, wait, "pay_address");
+    return wait > 0;
+  };
+
+  // The same answer for every link: nobody is woken up.
+  app.get("/p/:token", async (req, reply) => {
+    if (payAddress(req, reply) || !linked(req, reply)) return reply;
+    stats.count("pay.request");
+    return {
+      tag: "payRequest",
+      callback: `https://${config.publicHost}/p/${(req.params as { token: string }).token}/cb`,
+      minSendable: 1000, // millisatoshis: 1 sat to 1 BTC, as a tap's bounds
+      maxSendable: 100_000_000_000,
+      metadata: PAY_LINK_METADATA,
+    };
+  });
+
+  // The payer's amount wakes the phone, which makes an invoice from the card's wallet and sends it
+  // back on its session; the payer gets it, or an error, within payWaitMs.
+  app.get("/p/:token/cb", async (req, reply) => {
+    if (payAddress(req, reply)) return reply;
+    if (closing) return fail(reply, 503);
+    const { amount } = req.query as Record<string, unknown>;
+    const msat = typeof amount === "string" && /^[1-9][0-9]{3,11}$/.test(amount) ? Number(amount) : 0;
+    if (msat < 1000 || msat > 100_000_000_000) return fail(reply, 400);
+    const found = linked(req, reply);
+    if (!found) return reply;
+    const channel = found.link.channel.toString("hex");
+    const unit = unitTag(req.ip);
+    const full = sessions.size >= MAX_SESSIONS ? "busy" : busy(channel, unit);
+    if (full) {
+      stats.count(`pay.${full}`);
+      return fail(reply, 503);
+    }
+    const wait = payCallbacks.hit(found.link.channel);
+    if (wait) return tooMany(reply, wait, "pay_channel");
+
+    const session = randomHex(16);
+    const wsToken = randomHex(16);
+    const result = sessions.pay(session, { wsToken, channel }, msat, unit);
+    // Sealed for the channel's key as it is now. The push goes to the token in the link, which may be
+    // stale (app reinstalled, another phone): its DeviceNotRegistered stops nothing (expo.ts).
+    const plaintext = JSON.stringify({ kind: "pay", channel, session, wsToken, relay: config.publicHost });
+    const { pushToken } = found.link;
+    wake(found.channel.pubkey, plaintext, session, found.channel.listen, async (packet) => {
+      if (!pushToken) return stats.count("pay.no_token");
+      return expo.notify(null, 0, pushToken, packet);
+    });
+    return send(reply, await result);
   });
 
   // --- phone ---------------------------------------------------------------------------------------

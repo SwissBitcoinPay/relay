@@ -31,6 +31,15 @@ Swiss Bitcoin Pay for anything.
    (`{"status":"OK"}` or a LUD-03 error), within 65 s: a minute for the cardholder to confirm, and
    time for the answer to come back.
 
+**Receiving: the pay link.** When the phone asked for it (`PUT /v1/channel` `pay`), each tap's
+answer also carries a `payLink` ([LUD-19](https://github.com/lnurl/luds/blob/luds/19.md)), with
+which the terminal can send money back to the card, a refund for instance, up to an hour later.
+The relay keeps nothing of it: the link's token, sealed with a key of the relay's own, holds the
+channel, its expiry and the tap's push token. A wallet that pays it reads the same `payRequest` for
+every link (LUD-06); its amount wakes the phone, which makes an invoice paid to the card's own
+wallet, committed to the SHA-256 of that fixed metadata, and sends it back through the relay within
+30 s.
+
 ## What the relay can and cannot do
 
 By construction, the relay cannot pay on its own, forge a valid tap, read the card data in a tap
@@ -40,12 +49,13 @@ key, created and discarded while sealing one wake-up packet for the phone's publ
 
 What it stores, and nothing else ([`src/db.ts`](src/db.ts)): per channel, the SHA-256 of the
 channel secret, the phone's public key, a counter, the day of last activity, a push on/off
-flag and, for a phone that listens, the SHA-256 of its listening token (random, the phone's own for
-this relay: it names no device anywhere else; a phone's channels share it, as they share its public
-key); and the fingerprints of the card's upcoming taps, each with the phone's push token **sealed**
-under a key derived from that tap's `c`. The relay can open a token only when the card is really
-tapped: at rest, its database links no channel to a device. That holds against reading the file,
-not against a costly brute force: `c` has 64 bits and each stored fingerprint checks a guess with
+flag, whether taps get a [pay link](#pay-link-lud-06) and, for a phone that listens, the SHA-256
+of its listening token (random, the phone's own for this relay: it names no device anywhere else; a
+phone's channels share it, as they share its public key); the fingerprints of the card's upcoming
+taps, each with the phone's push token **sealed** under a key derived from that tap's `c`; and its
+own key for pay links (below). The relay can open a token only when the card is really tapped: at
+rest, its database links no channel to a device. That holds against reading the file, not against
+a costly brute force: `c` has 64 bits and each stored fingerprint checks a guess with
 one SHA-256, so finding one `c` of a channel with 2048 fingerprints pending, hence its token, takes
 about 2^53 hashes. Payment sessions live in memory only.
 
@@ -83,6 +93,22 @@ The app is where this is contained, and the relay has no say in it:
 The terminal knows the session of its own sale and can sabotage that one sale, nothing more; it
 never learns `wsToken`.
 
+**Pay links.** The relay holds one long-lived secret: the 32-byte key that seals pay links, drawn
+at the first start and kept in its database (`secrets`). A link's token holds, sealed with it
+(AES-256-GCM, random IV), the channel id, the link's expiry and the push token opened at that tap;
+it is stored nowhere, and two links of one card, padded to one length, have nothing in common for
+whoever holds them. The relay sees in passing a link's amount and the invoice the phone makes for
+it. It cannot make the card pay, nor touch its balance. It can make the phone create invoices, to
+its holder's benefit, or drop them. **A dishonest or compromised relay can divert what is sent
+through a pay link**: it writes the link into the tap's answer, so it can give the terminal a link
+of its own, or hand the payer an invoice of its own (the description hash is public, LUD-06
+checks nothing else). Neither the terminal nor the phone can tell: the terminal only knows what the
+relay shows it. What is at stake is a payment sent to the card within the link's hour, never the
+card's funds; a cardholder who hosts their own relay only trusts themselves. Whoever steals the
+database **and** captures a link (from a terminal, a receipt) learns that link's channel and push
+token: what the relay itself saw at that tap. Without a captured link, the database reveals nothing
+more than without pay links.
+
 ## Host your own relay
 
 You need a machine reachable from the internet on ports 80 and 443, with Docker and the Compose
@@ -119,7 +145,7 @@ node scripts/smoke.mjs https://relay.example.com   # optional: ~30 end-to-end ch
   an older one brings back the channels deleted since and the fingerprints of the taps made since,
   which the relay would then accept again: the app's counter check is what refuses them.
 - **Settings** (`.env`, all optional besides `PUBLIC_HOST`): `RATE_CHANNEL_PER_MINUTE`,
-  `RATE_CREATE_PER_HOUR`, `RATE_TAP_PER_MINUTE`, `RATE_LISTEN_PER_MINUTE`, `LISTEN_MAX`,
+  `RATE_CREATE_PER_HOUR`, `RATE_TAP_PER_MINUTE`, `RATE_PAY_PER_MINUTE`, `RATE_LISTEN_PER_MINUTE`, `LISTEN_MAX`,
   `LISTEN_MAX_PER_ADDRESS`, `WAITING_MAX_PER_ADDRESS`, `CHANNEL_POW_BITS`, see [Abuse limits](#abuse-limits); `LISTEN_HEARTBEAT_SECONDS`, see
   [Listening phone](#listening-phone-v1listen).
 - **Logs**: `docker compose logs relay` shows start, stop, rare errors and one line of anonymous
@@ -206,9 +232,9 @@ title is `sattle.me`: the app writes the notification's text before it shows
 
 ### Information
 
-- `GET /v1/info` → `{"protocol":2,"version":"<semver>","listen":{"heartbeatSeconds":240},"handOver":true}`
+- `GET /v1/info` → `{"protocol":2,"version":"<semver>","listen":{"heartbeatSeconds":240},"handOver":true,"payLink":true}`
   (`listen`: this relay serves [`/v1/listen`](#listening-phone-v1listen); `handOver`: see
-  [Handing over](#phone))
+  [Handing over](#phone); `payLink`: see [Pay link](#pay-link-lud-06))
 - `GET /healthz` → `200`
 
 ### Channel (the phone)
@@ -219,7 +245,7 @@ of the secret's 32 bytes, as the channel id. There is no sign-up and no other cr
 
 | Route | Body | Answer |
 |---|---|---|
-| `PUT /v1/channel` | `{"pubkey": <P-256 uncompressed point, 65 bytes, base64url>, "listen"?: <32 bytes base64url> \| null}` (a `pushToken` field is refused: `400`) | `201` created, `200` replaced; body `{"pending","nextIdx"}` |
+| `PUT /v1/channel` | `{"pubkey": <P-256 uncompressed point, 65 bytes, base64url>, "listen"?: <32 bytes base64url> \| null, "pay"?: <boolean>}` (a `pushToken` field is refused: `400`) | `201` created, `200` replaced; body `{"pending","nextIdx"}` |
 | `POST /v1/channel/hashes` | `{"hashes": [{"h": <16 bytes base64url>, "t"?: <sealed push token>}, …]}`, 1 to 1024 per call | `{"pending","nextIdx"}`; `409` if more than 2048 would be pending |
 | `PATCH /v1/channel/hashes` | same body: new sealed tokens for fingerprints **still pending** (the push token changed; an entry without `t` loses its token); never adds one | `{"pending","nextIdx","updated"}` |
 | `GET /v1/channel` | | `{"pending","nextIdx"}` |
@@ -228,7 +254,9 @@ of the secret's 32 bytes, as the channel id. There is no sign-up and no other cr
 
 `PUT` on an existing channel replaces its public key; its fingerprints, sealed tokens and
 `nextIdx` are kept. `listen` is the SHA-256 of the phone's listening token
-([below](#listening-phone-v1listen)): set it, `null` to stop, or leave it out to keep it as it is. To start over, `DELETE` first. `nextIdx` is the index the next uploaded
+([below](#listening-phone-v1listen)): set it, `null` to stop, or leave it out to keep it as it is.
+`pay`: whether each tap gets a [pay link](#pay-link-lud-06), off at creation, kept as it is when
+absent (another type: `400`). To start over, `DELETE` first. `nextIdx` is the index the next uploaded
 fingerprint receives; a repeated fingerprint is ignored (its token too) but still advances it.
 `PATCH` only touches fingerprints that are still pending, so a fingerprint already erased by a tap
 can never come back. Base64url is unpadded and canonical.
@@ -262,7 +290,9 @@ tap goes on, without notification.
     the cardholder's own limits, 1 BTC at most; `defaultDescription` is empty: the terminal
     describes its own invoice). The phone is
     woken up without making the terminal wait. `payeeProof` tells the terminal that the callback
-    takes the payee proof below.
+    takes the payee proof below. A channel with `pay` gets one more field, last:
+    `"payLink":"lnurlp://<PUBLIC_HOST>/p/<token>"` ([below](#pay-link-lud-06)); the rest is the same,
+    byte for byte.
   - Unknown fingerprint: `404`. Known to two channels (collision): `409`, nothing erased, nobody
     woken up; the cardholder taps again.
 - `GET /cb/<session>?k1=<k1>&pr=<invoice>[&metadata=<LUD-06 metadata>][&verify=<LUD-21 URL>]`:
@@ -300,6 +330,34 @@ tap goes on, without notification.
   holder opens. Without a hold, a socket that closes before answering fails the terminal at once.
 - A session lives 60 s after the tap; once the terminal calls `/cb`, it lives as long as the
   terminal waits.
+- **Pay session** (woken by a [pay link](#pay-link-lud-06)'s callback): the relay sends
+  `{"pay":{"amountMsat":<integer>},"waitMs"}`; the phone answers `{"pr":<invoice, ln…, 2048
+  characters at most>}`, forwarded to the payer as is (the relay does not read it), or
+  `{"ok":false,"reason":…}`. No handing over (`{"hold":true}` is ignored): a socket that closes
+  without an answer fails the payer at once.
+
+### Pay link (LUD-06)
+
+A channel with `pay` gets a link with each tap: `lnurlp://<PUBLIC_HOST>/p/<token>`, a raw LUD-17
+URL (LUD-19 `payLink`), valid **1 hour** after the tap. The wallet that pays it calls:
+
+- `GET /p/<token>` → `{"tag":"payRequest","callback":"https://<PUBLIC_HOST>/p/<token>/cb","minSendable":1000,"maxSendable":100000000000,"metadata":"[[\"text/plain\",\"BoltCard\"]]"}`:
+  the same for every link, and nobody is woken up. The metadata never changes: the phone commits
+  its invoice to its SHA-256, `03e39559286b475e3f07bd979738cb68f0408a524eeb398273b1753cacadbbd9`.
+- `GET /p/<token>/cb?amount=<msat>`: `amount` a decimal integer from 1000 to 100000000000 (`400`
+  otherwise). The phone is woken up (a [pay session](#phone)) and the payer gets
+  `{"pr":<invoice>,"routes":[]}` within **30 s**, or a LUD-06 error (HTTP 200): the phone declined,
+  with its `reason` as for `/cb`, or, with an empty `reason`, the phone did not answer in time,
+  disconnected, or the relay is restarting. Too many waits (as `/cb`): `503`; more than 6 callbacks
+  for the channel in the hour: `429`, nobody woken up.
+- Both: `404` when the token does not open, has expired, or its channel no longer exists or no
+  longer has `pay`.
+
+The token is `base64url(IV ‖ AES-256-GCM(clear text) ‖ tag)` under the relay's own key, AAD
+`card-relay v2 pay link`, with clear text = version (1 byte, `1`) ‖ channel id (32) ‖ expiry
+(uint32 BE, Unix seconds) ‖ push token length (uint16 BE, 0 if none) ‖ push token (UTF-8) ‖ zeros
+up to 64 bytes of token (300 beyond 64): 175 characters, 490 with a token above 64 bytes. Only the
+relay opens it (reference vector in `test/pay.test.ts`).
 
 ### Listening phone (`/v1/listen`)
 
@@ -344,6 +402,10 @@ keeps its own connection to the relay and gets each tap of its channels on it at
   random IV, no AAD.
 - Plaintext: `{"p","c","session","wsToken","relay"}`. `p` and `c` as sent by the terminal, `relay`
   = `PUBLIC_HOST`: the app connects to `wss://<relay>/wait/<session>?t=<wsToken>`.
+- A pay link's callback seals, for the channel's key as it is then,
+  `{"kind":"pay","channel":<channel id, 64 hex>,"session","wsToken","relay"}`; a tap's packet has
+  no `kind`. It travels as a tap's does (open-app mode, listening socket, push to the token the
+  link holds).
 - Sent as `{"epk","iv","ct"}`, base64url. Reference decryption: `open()` in
   [`test/helpers.ts`](test/helpers.ts).
 - **Open-app mode**: the relay keeps each packet in memory, at most 60 s, until the phone
@@ -371,8 +433,9 @@ Expo push token is all it needs.
 - Push tickets are read at once; receipts are fetched 15 minutes later, by batches of up to 1000.
   `DeviceNotRegistered`, in a ticket or a receipt, stops the channel's notifications (unless the
   phone has uploaded sealed tokens since). Taps keep working in open-app mode; the next `POST` or
-  `PATCH /v1/channel/hashes` turns notifications back on. Tickets awaiting their receipt (channel,
-  never the token) are kept in memory only, and lost on restart.
+  `PATCH /v1/channel/hashes` turns notifications back on. A pay link's push stops nothing: the
+  token it holds may be older than the phone's. Tickets awaiting their receipt (channel, never the
+  token) are kept in memory only, and lost on restart.
 - Outcomes are only counted (`push.ok`, `push.DeviceNotRegistered`, `receipt.ok`, …). Expo's error
   messages quote the push token, so they are never logged.
 
@@ -405,6 +468,8 @@ at startup (no address is kept in clear, even in memory), and reset every window
 | Channel creations, per client address | 30 per hour | `RATE_CREATE_PER_HOUR` |
 | Taps (`GET /w`), per client address (IPv6: per /64); a terminal calls from its shop | 100 per minute; beyond, `429` and **nothing is erased** | `RATE_TAP_PER_MINUTE` |
 | Taps per channel | 10 per minute; beyond, `429` and **nothing is erased** | |
+| Requests to pay links (`GET /p/<token>` and its callback), per client address (IPv6: per /64) | 100 per minute | `RATE_PAY_PER_MINUTE` |
+| Pay link callbacks per channel (each wakes the phone; an iPhone shows a notification) | 6 per hour; beyond, `429` and nobody is woken up | |
 | Fingerprints pending per channel | 2048 | |
 | Request body | 512 KiB for `POST` and `PATCH /v1/channel/hashes` (1024 entries take about 130 KiB with a usual Expo token, 476 KiB at most); 32 KiB elsewhere | |
 | WebSocket message from the phone | 4 KiB (larger: the socket is closed) | |
@@ -413,7 +478,7 @@ at startup (no address is kept in clear, even in memory), and reset every window
 | Phones listening at once | 5,000 (beyond, a new one gets `503`); about 140 KB of RAM each, with Caddy | `LISTEN_MAX` |
 | Phones listening at once, per client address (IPv6: per /64) | 500 (beyond, a new one gets `503`) | `LISTEN_MAX_PER_ADDRESS` |
 | Changes of a channel's `listen` (`PUT /v1/channel`) | 10 per hour; beyond, `429` and nothing changed | |
-| Terminals waiting on `/cb` at once | 2,000 (beyond, `/cb` answers `503`, the session untouched). Each holds ~9 KB with a real invoice, ~65 KB at worst (measured): about 150 MB of RAM at most | |
+| Terminals waiting on `/cb` (and payers on a pay link's callback, counted together) at once | 2,000 (beyond, `/cb` answers `503`, the session untouched). Each holds ~9 KB with a real invoice, ~65 KB at worst (measured): about 150 MB of RAM at most | |
 | Terminals waiting on `/cb` at once, per channel | 3 (beyond, `503`, the session untouched) | |
 | Terminals waiting on `/cb` at once, per client address (IPv6: per /64) | 200 (beyond, `503`, the session untouched) | `WAITING_MAX_PER_ADDRESS` |
 | Inactive channels | erased, with their fingerprints, after **3 years** (1,095 days) without tap nor owner update (`PUT`, `POST` or `PATCH hashes`); reads do not count | |
@@ -446,13 +511,14 @@ everyone. `scripts/smoke.mjs` solves it when asked.
 - **No address stored**, in the database or the log (see the limits above).
 - **No tap history.** A tap erases fingerprints; what remains is the day of the channel's last
   activity, needed for the 3-year purge. Payment sessions live in memory, at most about 90 s.
+  A pay link is stored nowhere: the payer brings it back.
 - **Listening phones**: the relay sees a listening phone's address for as long as it is connected,
   and knows which channels it listens for; in memory only, gone when it disconnects. Never logged.
 - **Application log**: start, stop, rare errors (name and code only), and one line of anonymous
   counters per hour (`listen.open`, `listen.delivered`, `listen.dead`, …), e.g. `{"event":"stats","counts":{"tap.ok":17,"session.ok":12,"push.ok":17}}`.
-  Never a packet, push token, session, `k1`, invoice, payee proof, secret, `p` or `c`. A test runs
-  full payments and checks that none of them appears in the log, nor in the database file (the push
-  token is there only sealed).
+  Never a packet, push token, session, `k1`, invoice, payee proof, secret, `p`, `c`, pay link,
+  amount or reason. A test runs full payments and checks that none of them appears in the log, nor
+  in the database file (the push token is there only sealed).
 
 ## Development
 
@@ -463,8 +529,8 @@ src/log.ts       application log: one JSON line on stdout
 src/app.ts       HTTP routes (Fastify) and the WebSocket
 src/sessions.ts  in-memory pairing of a terminal and a phone, unclaimed wake-up packets
 src/listeners.ts listening phones (/v1/listen): their sockets, heartbeat, wake-up delivery
-src/db.ts        SQLite (node:sqlite): channels and tap fingerprints
-src/crypto.ts    decoders, tap fingerprint, ECIES sealing of the wake-up packet
+src/db.ts        SQLite (node:sqlite): channels, tap fingerprints, the pay link key
+src/crypto.ts    decoders, tap fingerprint, ECIES sealing of the wake-up packet, pay link tokens
 src/expo.ts      notifications through Expo Push: tickets, receipts, DeviceNotRegistered
 src/stats.ts     anonymous counters, logged once an hour
 src/limits.ts    in-memory rate limits (client address, channel)

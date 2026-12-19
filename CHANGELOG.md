@@ -1,5 +1,27 @@
 # Changelog
 
+## 1.1.0 - 2026-12-19
+
+### Pay links
+
+- A tap's answer can carry a `payLink` (LUD-19): a link with which the terminal sends money back
+  to the card, a refund for instance, for an hour. The phone asks for it per channel
+  (`PUT /v1/channel` `"pay": true`); `GET /v1/info` announces it (`"payLink": true`). A channel
+  that does not ask gets the same answers as before.
+- The link is stored nowhere: its token holds the channel, its expiry and the tap's push token,
+  sealed with a key of the relay's own. Two links of one card have nothing in common.
+- `GET /p/<token>` serves the same `payRequest` (LUD-06) for every link; its callback wakes the
+  phone (`{"kind":"pay",…}` packet), which makes an invoice from the card's wallet and sends it back
+  through its session within 30 s.
+- Limits: `RATE_PAY_PER_MINUTE` per client address (default 100), 6 callbacks per channel an hour;
+  the waits are counted with those of `/cb`.
+
+### Database
+
+- Schema 4, migrated in place from schema 3 at the first start, in one transaction: a `pay` flag
+  per channel and the pay link key. Relay 1.0 refuses schema 4: going back needs the backup made
+  before the update (docs/RELEASING.md, "Going back").
+
 ## 1.0.1 - 2026-12-05
 
 ### Security

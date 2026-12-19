@@ -1,7 +1,7 @@
-// Encoding helpers, input decoders and the wake-up packet encryption (ECIES).
+// Encoding helpers, input decoders, the wake-up packet encryption (ECIES) and the pay link tokens.
 // The relay never holds a long-lived private key: the ECDH key below is generated for one
 // packet and forgotten as soon as the packet is sealed.
-import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
+import { createCipheriv, createDecipheriv, createHash, randomBytes, timingSafeEqual } from "node:crypto";
 
 const subtle = globalThis.crypto.subtle;
 const enc = new TextEncoder();
@@ -12,6 +12,11 @@ export const TOKEN_INFO = "card-relay v2 push token";
 // A sealed push token: 12-byte IV, ciphertext of a token of 1 to 300 bytes, 16-byte GCM tag.
 export const SEALED_TOKEN_MIN = 12 + 1 + 16;
 export const SEALED_TOKEN_MAX = 12 + 300 + 16;
+export const PAY_LINK_AAD = "card-relay v2 pay link";
+// A pay link's clear text: version (1 byte), channel id (32), expiry (4), push token length (2), then
+// the push token in a room of 64 bytes, or of 300 (the longest a sealed token holds) beyond 64.
+const PAY_LINK_HEAD = 1 + 32 + 4 + 2;
+const PAY_LINK_ROOMS = [64, 300] as const;
 
 export type Packet = { epk: string; iv: string; ct: string };
 
@@ -121,6 +126,50 @@ export async function openToken(cHex: string, sealed: Uint8Array): Promise<strin
     );
     const pt = await subtle.decrypt({ name: "AES-GCM", iv: sealed.subarray(0, 12) }, key, sealed.subarray(12));
     return utf8.decode(pt);
+  } catch {
+    return undefined;
+  }
+}
+
+/** What a pay link holds: the channel to wake, until when (Unix seconds), this tap's push token. */
+export type PayLink = { channel: Buffer; expiresAt: number; pushToken: string | null };
+
+/**
+ * A pay link's token (/p/<token>): what the relay needs to wake the channel's phone when the link is
+ * paid, held by whoever holds the link instead of by the relay. AES-256-GCM under the relay's own
+ * key (db.ts payLinkKey), 12-byte random IV, AAD "card-relay v2 pay link"; clear text = version
+ * (1) ‖ channel id (32) ‖ expiry (uint32 BE, Unix seconds) ‖ push token length (uint16 BE, 0 for
+ * none) ‖ the token (UTF-8) ‖ zeros up to 64 bytes of token (300 beyond 64). Sent as
+ * base64url(IV ‖ ciphertext ‖ tag): two links of a channel have one length and nothing in common.
+ */
+export function sealPayLink(key: Uint8Array, { channel, expiresAt, pushToken }: PayLink): string {
+  const token = Buffer.from(pushToken ?? "", "utf8");
+  const room = PAY_LINK_ROOMS.find((n) => token.length <= n);
+  if (room === undefined) throw new RangeError("push token longer than 300 bytes");
+  const clear = Buffer.alloc(PAY_LINK_HEAD + room);
+  clear[0] = 1;
+  clear.set(channel, 1);
+  clear.writeUInt32BE(expiresAt, 33);
+  clear.writeUInt16BE(token.length, 37);
+  clear.set(token, PAY_LINK_HEAD);
+  const iv = randomBytes(12);
+  const cipher = createCipheriv("aes-256-gcm", key, iv).setAAD(enc.encode(PAY_LINK_AAD));
+  return b64url(Buffer.concat([iv, cipher.update(clear), cipher.final(), cipher.getAuthTag()]));
+}
+
+/** Opens a pay link's token. Undefined if it does not open, is of another version or has expired. */
+export function openPayLink(key: Uint8Array, token: unknown, nowSeconds: number): PayLink | undefined {
+  const sealed = fromB64urlRange(token, 12 + PAY_LINK_HEAD + PAY_LINK_ROOMS[0] + 16, 12 + PAY_LINK_HEAD + PAY_LINK_ROOMS[1] + 16);
+  if (!sealed) return undefined;
+  try {
+    const decipher = createDecipheriv("aes-256-gcm", key, sealed.subarray(0, 12)).setAAD(enc.encode(PAY_LINK_AAD));
+    decipher.setAuthTag(sealed.subarray(-16));
+    const clear = Buffer.concat([decipher.update(sealed.subarray(12, -16)), decipher.final()]);
+    const length = clear.readUInt16BE(37);
+    const expiresAt = clear.readUInt32BE(33);
+    if (clear[0] !== 1 || length > clear.length - PAY_LINK_HEAD || expiresAt <= nowSeconds) return undefined;
+    const pushToken = length ? utf8.decode(clear.subarray(PAY_LINK_HEAD, PAY_LINK_HEAD + length)) : null;
+    return { channel: clear.subarray(1, 33), expiresAt, pushToken };
   } catch {
     return undefined;
   }

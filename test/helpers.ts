@@ -24,8 +24,10 @@ export async function start(over: Partial<Config> = {}, deps: Parameters<typeof 
       rateChannelPerMinute: 0,
       rateCreatePerHour: 0,
       rateTapPerMinute: 0,
+      ratePayPerMinute: 0,
       powBits: 0,
       waitMs: 1000,
+      payWaitMs: 1000,
       sessionTtlMs: 2000,
       maxWaiting: 2_000,
       maxWaitingPerAddress: 0,
@@ -177,7 +179,7 @@ export const tap = (base: string, c: Uint8Array, p = hex(16).toUpperCase()) => c
 export const sessionOf = (callback: string) => callback.split("/cb/")[1]!;
 
 /** Decrypts a wake-up packet as the app does: ECDH(phone key, epk) → HKDF("card-relay v2") → AES-256-GCM. */
-export async function open(privateKey: webcrypto.CryptoKey, packet: Packet) {
+export async function open<T = { p: string; c: string; session: string; wsToken: string; relay: string }>(privateKey: webcrypto.CryptoKey, packet: Packet) {
   const epk = Buffer.from(packet.epk, "base64url");
   const pub = await crypto.subtle.importKey("raw", epk, { name: "ECDH", namedCurve: "P-256" }, false, []);
   const shared = await crypto.subtle.deriveBits({ name: "ECDH", public: pub }, privateKey, 256);
@@ -190,7 +192,7 @@ export async function open(privateKey: webcrypto.CryptoKey, packet: Packet) {
     ["decrypt"],
   );
   const pt = await crypto.subtle.decrypt({ name: "AES-GCM", iv: Buffer.from(packet.iv, "base64url") }, key, Buffer.from(packet.ct, "base64url"));
-  return JSON.parse(new TextDecoder().decode(pt)) as { p: string; c: string; session: string; wsToken: string; relay: string };
+  return JSON.parse(new TextDecoder().decode(pt)) as T;
 }
 
 /** Polls the owner's unclaimed packets until one arrives (the relay seals them right after /w). */

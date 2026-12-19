@@ -350,7 +350,7 @@ describe("proof of work (reserved, off by default)", () => {
   test("off: /v1/info is exactly {protocol, version, listen} and no nonce is asked", async () => {
     const r = await start();
     try {
-      assert.deepEqual(Object.keys((await call(r.base, "GET", "/v1/info")).body).sort(), ["handOver", "listen", "protocol", "version"]);
+      assert.deepEqual(Object.keys((await call(r.base, "GET", "/v1/info")).body).sort(), ["handOver", "listen", "payLink", "protocol", "version"]);
     } finally {
       await r.stop();
     }
@@ -379,7 +379,7 @@ describe("proof of work (reserved, off by default)", () => {
 });
 
 describe("privacy", () => {
-  test("neither the log nor the database file holds an address, secret, push token, packet, session, k1, invoice, payee proof, p or c", async () => {
+  test("neither the log nor the database file holds an address, secret, push token, packet, session, k1, invoice, payee proof, p, c, pay link, amount or reason", async () => {
     const dir = mkdtempSync(join(tmpdir(), "relay-"));
     const secrets: string[] = [];
     let r: Awaited<ReturnType<typeof start>> | undefined;
@@ -387,6 +387,7 @@ describe("privacy", () => {
       r = await start({ dbPath: join(dir, "relay.sqlite"), rateChannelPerMinute: 30, trustProxy: "loopback" });
       const phone = await makePhone(6);
       await enroll(r.base, phone);
+      await call(r.base, "PUT", "/v1/channel", { secret: phone.secret, body: { pubkey: phone.pubkey, pay: true } });
       secrets.push(phone.secret, phone.pushToken, "203.0.113.77", "127.0.0.1");
       await call(r.base, "GET", "/v1/channel", { secret: phone.secret, headers: { "x-forwarded-for": "203.0.113.77" } });
       for (let i = 0; i < 3; i++) {
@@ -399,13 +400,31 @@ describe("privacy", () => {
         const [shop, address, verifyId] = [hex(8), hex(8), hex(32)];
         const metadata = `[["text/plain","Shop ${shop}"],["text/identifier","sbp${address}@breez.tips"]]`;
         const verify = `https://breez.tips/lnurlp/verify/${verifyId}`;
-        secrets.push(p, clear.c, clear.session, clear.wsToken, w.body.k1, pr, shop, address, verifyId, packet.ct, packet.epk);
+        secrets.push(p, clear.c, clear.session, clear.wsToken, w.body.k1, pr, shop, address, verifyId, packet.ct, packet.epk, w.body.payLink.split("/p/")[1]);
         const ws = await connect(r.base, clear.session, clear.wsToken);
         const proof = `&metadata=${encodeURIComponent(metadata)}&verify=${encodeURIComponent(verify)}`;
         const pending = call(r.base, "GET", `/cb/${clear.session}?k1=${w.body.k1}&pr=${pr}${proof}`);
         await ws.next();
         ws.ws.send(JSON.stringify(i === 1 ? { ok: false, reason: "no funds" } : { ok: true }));
         await pending;
+        // The tap's pay link, paid once and declined once.
+        const link = w.body.payLink.split("/p/")[1];
+        for (const [j, answer] of [{ pr: `lnbc${hex(20)}` }, { ok: false, reason: `Cannot receive ${hex(8)}` }].entries()) {
+          const amount = String(1000 * (100_000 + randomBytes(2).readUInt16BE()));
+          await call(r.base, "GET", `/p/${link}`);
+          const paid = call(r.base, "GET", `/p/${link}/cb?amount=${amount}`);
+          // Its packet, as the push brings it: the newest of kind "pay" (each tap and callback pushes once).
+          let wake: { kind?: string; session: string; wsToken: string } | undefined;
+          for (const x of (await r.fake.waitFor("/send", 3 * i + 2 + j)).toReversed()) {
+            wake = await open<{ kind?: string; session: string; wsToken: string }>(phone.privateKey, x.body[0].data.cr);
+            if (wake.kind === "pay") break;
+          }
+          const socket = await connect(r.base, wake!.session, wake!.wsToken);
+          await socket.next();
+          socket.ws.send(JSON.stringify(answer));
+          await paid;
+          secrets.push(amount, wake!.session, wake!.wsToken, answer.pr ?? answer.reason!);
+        }
       }
       await tap(r.base, phone.cs[1]!); // replay
       await call(r.base, "GET", `/w?p=zz&c=${hex(8)}`);
@@ -420,12 +439,15 @@ describe("privacy", () => {
       for (const f of files) assert.ok(!f.includes(s) && !f.includes(s.toLowerCase()), `database contains ${s.slice(0, 12)}…`);
     }
     assert.ok(r!.fake.sends().every((x) => x.body[0].to === secrets[1]), "the token was still used for every push");
-    assert.equal(r!.fake.sends().length, 3, "one push per paid tap");
+    assert.equal(r!.fake.sends().length, 9, "one push per paid tap, one per pay link callback");
     const stats = JSON.parse(out.split("\n").find((l) => l.includes('"stats"'))!).counts;
     assert.equal(stats["tap.ok"], 3);
     assert.equal(stats["tap.unknown"], 1);
     assert.equal(stats["session.ok"], 2);
     assert.equal(stats["session.declined"], 1);
     assert.equal(stats["channel.created"], 1);
+    assert.equal(stats["pay.request"], 6);
+    assert.equal(stats["pay.ok"], 3);
+    assert.equal(stats["pay.declined"], 3);
   });
 });
