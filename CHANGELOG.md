@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.1.1 - 2026-12-29
+
+### Security
+
+- `semver` 7.8.6 in the lockfile, a dependency of Fastify, which reads its plugins' version
+  ranges with it when the relay starts. Parsing a crafted range could take a very long time
+  ([GHSA-rfgr-cjwv-66j6](https://github.com/advisories/GHSA-rfgr-cjwv-66j6)); the relay parses
+  no range that a client sends.
+
 ## 1.1.0 - 2026-12-19
 
 ### Pay links
