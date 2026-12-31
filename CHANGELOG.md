@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.1.2 - 2026-12-31
+
+### Security
+
+- `ws` 8.23.4 in the lockfile, the WebSocket library. It fixes four denial-of-service advisories
+  of the library: [GHSA-w7p6-25gg-jppr](https://github.com/advisories/GHSA-w7p6-25gg-jppr),
+  [GHSA-rx28-c24h-x234](https://github.com/advisories/GHSA-rx28-c24h-x234),
+  [GHSA-25qv-j4h4-x525](https://github.com/advisories/GHSA-25qv-j4h4-x525) and
+  [GHSA-8862-65x6-997w](https://github.com/advisories/GHSA-8862-65x6-997w). Updating is
+  recommended for every relay.
+
 ## 1.1.1 - 2026-12-29
 
 ### Security
